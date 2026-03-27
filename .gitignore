@@ -1,0 +1,16 @@
+# Data — large files and outputs (not tracked)
+data/raw/
+data/processed/
+data/analysis/
+data/findings/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# OS
+.DS_Store
