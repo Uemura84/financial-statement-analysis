@@ -216,6 +216,78 @@ def _filter_ordem_exerc(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _convert_itr_ytd_to_standalone(pivot: pd.DataFrame) -> pd.DataFrame:
+    """Convert ITR cumulative YTD account values to standalone quarterly values.
+
+    CVM ITR files report cumulative year-to-date figures:
+      Q1 (Mar): Jan–Mar — already standalone, no change needed
+      Q2 (Jun): Jan–Jun → subtract Q1_YTD to get standalone Apr–Jun
+      Q3 (Sep): Jan–Sep → subtract Q2_YTD to get standalone Jul–Sep
+
+    Adds 'is_standalone' flag:
+      True  — value is a clean standalone quarter (or annual DFP row)
+      False — preceding quarter was missing; original YTD value left in place
+    """
+    pivot = pivot.copy()
+    pivot['DT_REFER_dt'] = pd.to_datetime(pivot['DT_REFER'], errors='coerce')
+    pivot['_month'] = pivot['DT_REFER_dt'].dt.month
+    pivot['_year']  = pivot['DT_REFER_dt'].dt.year
+
+    # DFP rows are annual — always standalone
+    pivot['is_standalone'] = True
+
+    # Columns to convert: financial account values (descriptions from DRE_ACCOUNTS)
+    account_cols = [c for c in pivot.columns if c in set(DRE_ACCOUNTS.values())]
+
+    itr_mask = pivot['_doc_type'] == 'ITR'
+
+    for company in pivot.loc[itr_mask, 'DENOM_CIA'].unique():
+        comp_idx = pivot[(pivot['DENOM_CIA'] == company) & itr_mask].index
+        comp = pivot.loc[comp_idx]
+
+        for year in comp['_year'].dropna().unique():
+            yr_comp = comp[comp['_year'] == year]
+
+            q1 = yr_comp[yr_comp['_month'] == 3]
+            q2 = yr_comp[yr_comp['_month'] == 6]
+            q3 = yr_comp[yr_comp['_month'] == 9]
+
+            # Capture original YTD values before any modification
+            q1_vals = {col: pivot.at[q1.index[0], col] for col in account_cols
+                       if not q1.empty and col in pivot.columns}
+            q2_vals = {col: pivot.at[q2.index[0], col] for col in account_cols
+                       if not q2.empty and col in pivot.columns}
+
+            # Convert Q2: standalone = Q2_YTD - Q1_YTD
+            if not q2.empty:
+                q2_idx = q2.index[0]
+                if not q1.empty:
+                    for col in account_cols:
+                        if col in pivot.columns:
+                            v_q2 = q2_vals.get(col)
+                            v_q1 = q1_vals.get(col)
+                            if pd.notna(v_q2) and pd.notna(v_q1):
+                                pivot.at[q2_idx, col] = v_q2 - v_q1
+                else:
+                    pivot.at[q2_idx, 'is_standalone'] = False  # missing Q1
+
+            # Convert Q3: standalone = Q3_YTD - Q2_YTD (original Q2_YTD used)
+            if not q3.empty:
+                q3_idx = q3.index[0]
+                if not q2.empty:
+                    for col in account_cols:
+                        if col in pivot.columns:
+                            v_q3_orig = pivot.at[q3_idx, col]
+                            v_q2 = q2_vals.get(col)   # original Q2_YTD
+                            if pd.notna(v_q3_orig) and pd.notna(v_q2):
+                                pivot.at[q3_idx, col] = v_q3_orig - v_q2
+                else:
+                    pivot.at[q3_idx, 'is_standalone'] = False  # missing Q2
+
+    pivot.drop(columns=['DT_REFER_dt', '_month', '_year'], inplace=True)
+    return pivot
+
+
 def parse_all_data():
     """Parse all downloaded ZIPs and extract target company data."""
     print("\n" + "=" * 60)
@@ -331,13 +403,26 @@ def build_ebitda_analysis(datasets: dict):
 
     rows_raw = len(dre)
 
-    # Deduplicate: prefer DFP over ITR for the same company+period+account.
-    # Annual DFP and quarterly ITR files can both contain a year-end row.
-    dre['_doc_priority'] = dre['_doc_type'].map({'DFP': 0, 'ITR': 1}).fillna(2)
+    # Deduplicate: prefer DFP over ITR, and within ITR prefer standalone quarterly
+    # rows over YTD cumulative rows (CVM ITR files include both formats for Q2/Q3).
+    # Standalone ITR rows have DT_INI_EXERC != Jan 1 (e.g., Apr 1 for Q2, Jul 1 for Q3).
+    # YTD rows start on Jan 1 of the reference year (e.g., Jan 1 for a Jun 30 period).
+    if 'DT_INI_EXERC' in dre.columns:
+        ini_dt = pd.to_datetime(dre['DT_INI_EXERC'], errors='coerce')
+        is_ytd_itr = (
+            (dre['_doc_type'] == 'ITR') &
+            (ini_dt.dt.month == 1) & (ini_dt.dt.day == 1)
+        )
+        dre['_row_priority'] = 1   # ITR standalone (non-Jan-1 start)
+        dre.loc[dre['_doc_type'] == 'DFP', '_row_priority'] = 0
+        dre.loc[is_ytd_itr, '_row_priority'] = 2  # ITR YTD (lowest priority)
+    else:
+        dre['_row_priority'] = dre['_doc_type'].map({'DFP': 0, 'ITR': 1}).fillna(2)
+
     dre = (
-        dre.sort_values('_doc_priority')
+        dre.sort_values('_row_priority')
            .drop_duplicates(subset=['DENOM_CIA', 'DT_REFER', 'CD_CONTA'], keep='first')
-           .drop(columns='_doc_priority')
+           .drop(columns='_row_priority')
     )
     rows_after_dedup = len(dre)
 
@@ -351,11 +436,37 @@ def build_ebitda_analysis(datasets: dict):
     print(f"  Companies: {dre['DENOM_CIA'].unique().tolist()}")
     print(f"  Date range: {dre['DT_REFER'].min()} to {dre['DT_REFER'].max()}")
 
+    # Compute standalone flag before pivoting so it survives the pivot_table aggregation.
+    # After the dedup above, each ITR row is either:
+    #   - standalone quarterly (DT_INI_EXERC != Jan 1 of reference year, e.g., Apr 1 for Q2)
+    #   - Q1 / DFP annual (DT_INI_EXERC = Jan 1, but Jan–Mar = Q1 standalone = YTD identical)
+    # Both cases are standalone; the YTD-only rows (Jan-1 start + Q2/Q3) were deprioritised
+    # in the dedup and only survive if no standalone row existed.
+    if 'DT_INI_EXERC' in dre.columns:
+        ini_dt = pd.to_datetime(dre['DT_INI_EXERC'], errors='coerce')
+        ref_dt = pd.to_datetime(dre['DT_REFER'], errors='coerce')
+        ytd_only = (
+            (dre['_doc_type'] == 'ITR') &
+            (ini_dt.dt.month == 1) & (ini_dt.dt.day == 1) &
+            (ini_dt.dt.year == ref_dt.dt.year) &
+            (ref_dt.dt.month != 3)   # Q1 (March) is standalone even with Jan-1 start
+        )
+        dre['_is_standalone'] = ~ytd_only
+    else:
+        dre['_is_standalone'] = True
+
     # Filter to key EBITDA-relevant accounts
     key_accounts = list(DRE_ACCOUNTS.keys())
     dre_key = dre[dre['CD_CONTA'].isin(key_accounts)].copy()
 
     print(f"  Key account rows: {len(dre_key)}")
+
+    # Capture standalone flag per (company, period, doc_type) for merging into pivot
+    standalone_map = (
+        dre_key.groupby(['DENOM_CIA', 'DT_REFER', '_doc_type'])['_is_standalone']
+        .first().reset_index()
+        .rename(columns={'_is_standalone': 'is_standalone'})
+    )
 
     # Pivot: one row per company-period, one column per account
     pivot = dre_key.pivot_table(
@@ -369,6 +480,10 @@ def build_ebitda_analysis(datasets: dict):
     pivot.columns.name = None
     col_renames = {code: desc for code, desc in DRE_ACCOUNTS.items() if code in pivot.columns}
     pivot.rename(columns=col_renames, inplace=True)
+
+    # Attach standalone flag to pivot (replaces the old YTD subtraction approach)
+    pivot = pivot.merge(standalone_map, on=['DENOM_CIA', 'DT_REFER', '_doc_type'], how='left')
+    pivot['is_standalone'] = pivot['is_standalone'].fillna(True)
 
     # Compute derived metrics
     revenue_col = DRE_ACCOUNTS.get("3.01")
@@ -437,6 +552,11 @@ def build_ebitda_analysis(datasets: dict):
     if revenue_col in pivot.columns and len(pivot) > 0:
         missing_revenue_pct = round(pivot[revenue_col].isna().sum() / len(pivot) * 100, 1)
 
+    itr_rows = pivot[pivot['_doc_type'] == 'ITR']
+    itr_standalone_count = int(
+        itr_rows['is_standalone'].sum() if 'is_standalone' in itr_rows.columns else len(itr_rows)
+    )
+
     quality_stats = {
         'rows_raw': rows_raw,
         'rows_after_dedup': rows_after_dedup,
@@ -445,6 +565,7 @@ def build_ebitda_analysis(datasets: dict):
         'date_range': (str(dre['DT_REFER'].min()), str(dre['DT_REFER'].max())),
         'doc_types': dre['_doc_type'].value_counts().to_dict(),
         'missing_revenue_pct': missing_revenue_pct,
+        'itr_standalone_rows': itr_standalone_count,
     }
 
     # Save

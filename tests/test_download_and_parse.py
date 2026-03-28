@@ -243,3 +243,96 @@ class TestBuildEbitdaAnalysis:
         pivot, _ = m.build_ebitda_analysis({"dre": [pd.DataFrame(dfp_rows + itr_rows)]})
         revenue_col = m.DRE_ACCOUNTS["3.01"]
         assert abs(pivot[revenue_col].iloc[0] - 999.0) < 0.1
+
+    @patch("json.dump")
+    @patch("pandas.DataFrame.to_csv")
+    def test_standalone_itr_preferred_over_ytd_itr(self, _mock_csv, _mock_json):
+        # Same period has two ITR rows: YTD (Jan-1 start) and standalone (Apr-1 start)
+        # The standalone row's value should be kept.
+        ytd_row = {**_make_dre_rows("A", "2023-06-30", "ITR", {"3.01": 50000.0})[0],
+                   "DT_INI_EXERC": "2023-01-01"}
+        std_row = {**_make_dre_rows("A", "2023-06-30", "ITR", {"3.01": 25000.0})[0],
+                   "DT_INI_EXERC": "2023-04-01"}
+        pivot, _ = m.build_ebitda_analysis({"dre": [pd.DataFrame([ytd_row, std_row])]})
+        revenue_col = m.DRE_ACCOUNTS["3.01"]
+        assert abs(pivot[revenue_col].iloc[0] - 25000.0) < 0.1
+
+    @patch("json.dump")
+    @patch("pandas.DataFrame.to_csv")
+    def test_is_standalone_true_for_non_jan1_start(self, _mock_csv, _mock_json):
+        # ITR row with Apr-1 DT_INI_EXERC (standalone quarter) → is_standalone=True
+        row = {**_make_dre_rows("A", "2023-06-30", "ITR", {"3.01": 25000.0})[0],
+               "DT_INI_EXERC": "2023-04-01"}
+        pivot, _ = m.build_ebitda_analysis({"dre": [pd.DataFrame([row])]})
+        assert "is_standalone" in pivot.columns
+        assert pivot["is_standalone"].iloc[0] == True
+
+    @patch("json.dump")
+    @patch("pandas.DataFrame.to_csv")
+    def test_is_standalone_false_for_ytd_only_q2(self, _mock_csv, _mock_json):
+        # ITR Q2 with Jan-1 DT_INI_EXERC (YTD only, no standalone row) → is_standalone=False
+        row = {**_make_dre_rows("A", "2023-06-30", "ITR", {"3.01": 50000.0})[0],
+               "DT_INI_EXERC": "2023-01-01"}
+        pivot, _ = m.build_ebitda_analysis({"dre": [pd.DataFrame([row])]})
+        assert pivot["is_standalone"].iloc[0] == False
+
+
+# ---------------------------------------------------------------------------
+# _convert_itr_ytd_to_standalone
+# ---------------------------------------------------------------------------
+
+class TestConvertItrYtdToStandalone:
+    """YTD-to-standalone conversion for ITR quarterly rows."""
+
+    @property
+    def _col(self):
+        return m.DRE_ACCOUNTS["3.01"]  # "Receita de Venda de Bens e/ou Serviços"
+
+    def _row(self, dt_refer, doc_type, value):
+        return {"DENOM_CIA": "A", "DT_REFER": dt_refer, "_doc_type": doc_type, self._col: value}
+
+    def test_q1_itr_value_unchanged(self):
+        df = pd.DataFrame([self._row("2023-03-31", "ITR", 100.0)])
+        result = m._convert_itr_ytd_to_standalone(df)
+        assert abs(result[self._col].iloc[0] - 100.0) < 0.01
+
+    def test_q1_itr_is_standalone(self):
+        df = pd.DataFrame([self._row("2023-03-31", "ITR", 100.0)])
+        result = m._convert_itr_ytd_to_standalone(df)
+        assert result["is_standalone"].iloc[0] == True
+
+    def test_q2_standalone_equals_q2_minus_q1(self):
+        df = pd.DataFrame([
+            self._row("2023-03-31", "ITR", 100.0),
+            self._row("2023-06-30", "ITR", 250.0),
+        ])
+        result = m._convert_itr_ytd_to_standalone(df)
+        q2 = result[result["DT_REFER"] == "2023-06-30"]
+        assert abs(q2[self._col].iloc[0] - 150.0) < 0.01   # 250 - 100
+
+    def test_q3_uses_original_q2_ytd_not_converted_q2(self):
+        df = pd.DataFrame([
+            self._row("2023-03-31", "ITR", 100.0),
+            self._row("2023-06-30", "ITR", 250.0),
+            self._row("2023-09-30", "ITR", 420.0),
+        ])
+        result = m._convert_itr_ytd_to_standalone(df)
+        q3 = result[result["DT_REFER"] == "2023-09-30"]
+        # Q3 = 420 - 250 (original Q2 YTD), NOT 420 - 150 (converted Q2)
+        assert abs(q3[self._col].iloc[0] - 170.0) < 0.01
+
+    def test_dfp_rows_unchanged(self):
+        df = pd.DataFrame([self._row("2023-12-31", "DFP", 1000.0)])
+        result = m._convert_itr_ytd_to_standalone(df)
+        assert result[self._col].iloc[0] == 1000.0
+        assert result["is_standalone"].iloc[0] == True
+
+    def test_q2_without_q1_marked_not_standalone(self):
+        df = pd.DataFrame([self._row("2023-06-30", "ITR", 250.0)])
+        result = m._convert_itr_ytd_to_standalone(df)
+        assert result["is_standalone"].iloc[0] == False
+
+    def test_q3_without_q2_marked_not_standalone(self):
+        df = pd.DataFrame([self._row("2023-09-30", "ITR", 420.0)])
+        result = m._convert_itr_ytd_to_standalone(df)
+        assert result["is_standalone"].iloc[0] == False

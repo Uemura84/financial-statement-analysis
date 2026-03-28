@@ -343,6 +343,31 @@ class TestDetectAnomalies:
         findings = m.detect_anomalies(df)
         assert all(f["severity"] == "HIGH" for f in findings)
 
+    def test_data_artifact_flagged_as_low_confidence(self):
+        # COGS > 100% → DATA_ISSUE, LOW
+        df = _margin_df("BRASKEM", [80, 81, 82, 83, 84, 120], col="COGS_pct_Revenue")
+        findings = m.detect_anomalies(df)
+        artifact = [f for f in findings if f["value"] == 120.0]
+        assert len(artifact) > 0
+        assert artifact[0]["anomaly_type"] == "DATA_ISSUE"
+        assert artifact[0]["confidence_score"] == "LOW"
+
+    def test_isolated_anomaly_is_one_time_event(self):
+        # Single outlier, no adjacent outliers → LOW_CONFIDENCE_SIGNAL, MEDIUM
+        df = _margin_df("BRASKEM", [20, 21, 20, 22, 21, 80])
+        findings = m.detect_anomalies(df)
+        assert findings[0]["anomaly_type"] == "LOW_CONFIDENCE_SIGNAL"
+        assert findings[0]["confidence_score"] == "MEDIUM"
+
+    def test_consecutive_anomalies_are_structural(self):
+        # 6 normal values + 2 adjacent outliers at the end → VALID_SIGNAL, HIGH
+        # Needs enough normal points so IQR is tight and 80/85 are clearly outliers
+        df = _margin_df("BRASKEM", [20, 21, 20, 21, 20, 21, 80, 85])
+        findings = m.detect_anomalies(df)
+        structural = [f for f in findings if f.get("anomaly_type") == "VALID_SIGNAL"]
+        assert len(structural) >= 1
+        assert all(f["confidence_score"] == "HIGH" for f in structural)
+
 
 # ---------------------------------------------------------------------------
 # analyze_yoy_comparison
@@ -548,3 +573,939 @@ class TestDedupYoyVsAnomalies:
         ]
         result = m._dedup_yoy_vs_anomalies(findings)
         assert any(f["pattern"] == "YoY quarter comparison" for f in result)
+
+
+# ---------------------------------------------------------------------------
+# _add_confidence_scores
+# ---------------------------------------------------------------------------
+
+class TestAddConfidenceScores:
+    def test_high_magnitude_gets_high_confidence(self):
+        # shift_pp = 12 → ratio = 4.0 × base 3pp → HIGH
+        f = {"pattern": "Cost composition drift", "shift_pp": 12.0}
+        m._add_confidence_scores([f])
+        assert f["confidence_score"] == "HIGH"
+
+    def test_low_magnitude_gets_low_confidence(self):
+        # shift_pp = 3.2 → ratio = 1.07 < 1.3 → LOW
+        f = {"pattern": "Cost composition drift", "shift_pp": 3.2}
+        m._add_confidence_scores([f])
+        assert f["confidence_score"] == "LOW"
+
+    def test_medium_magnitude_gets_medium_confidence(self):
+        # shift_pp = 5.0 → ratio = 1.67, between 1.3 and 2.0 → MEDIUM
+        f = {"pattern": "Cost composition drift", "shift_pp": 5.0}
+        m._add_confidence_scores([f])
+        assert f["confidence_score"] == "MEDIUM"
+
+    def test_peer_divergence_n2_uses_gap_pp(self):
+        # gap_pp = 25 for margin metric (base = 10) → ratio = 2.5 → HIGH
+        f = {"pattern": "Peer divergence", "gap_pp": 25.0, "metric": "Gross_Margin_pct"}
+        m._add_confidence_scores([f])
+        assert f["confidence_score"] == "HIGH"
+
+    def test_existing_confidence_not_overwritten(self):
+        # Statistical anomaly already has confidence_score → must not be overwritten
+        f = {"pattern": "Statistical anomaly", "confidence_score": "LOW"}
+        m._add_confidence_scores([f])
+        assert f["confidence_score"] == "LOW"
+
+
+# ---------------------------------------------------------------------------
+# synthesize_company_narratives
+# ---------------------------------------------------------------------------
+
+class TestSynthesizeCompanyNarratives:
+    def test_returns_one_narrative_per_company(self):
+        findings = [
+            {"company": "BRASKEM", "pattern": "Margin compression",
+             "annual_change_pp": -4.0, "current_level": 5.0, "metric": "EBIT_Margin_pct"},
+        ]
+        result = m.synthesize_company_narratives(findings, pd.DataFrame())
+        assert len(result) == 1
+        assert result[0]["pattern"] == "Company Narrative"
+
+    def test_narrative_severity_and_confidence(self):
+        findings = [{"company": "A", "pattern": "Margin compression",
+                     "annual_change_pp": -3.0, "current_level": 10.0,
+                     "metric": "Gross_Margin_pct"}]
+        result = m.synthesize_company_narratives(findings, pd.DataFrame())
+        assert result[0]["severity"] == "SUMMARY"
+        assert result[0]["confidence_score"] == "SUMMARY"
+
+    def test_empty_findings_returns_empty(self):
+        assert m.synthesize_company_narratives([], pd.DataFrame()) == []
+
+    def test_drift_and_compression_combined_signals_deterioration(self):
+        findings = [
+            {"company": "A", "pattern": "Cost composition drift",
+             "metric": "COGS_pct_Revenue", "shift_pp": 8.0,
+             "first_half_avg": 70.0, "second_half_avg": 78.0},
+            {"company": "A", "pattern": "Margin compression",
+             "metric": "EBIT_Margin_pct", "annual_change_pp": -3.0, "current_level": 5.0},
+        ]
+        result = m.synthesize_company_narratives(findings, pd.DataFrame())
+        assert "deteriorating" in result[0]["insight"]
+
+    def test_two_companies_produce_two_narratives(self):
+        findings = [
+            {"company": "A", "pattern": "Margin compression",
+             "annual_change_pp": -3.0, "current_level": 10.0, "metric": "Gross_Margin_pct"},
+            {"company": "B", "pattern": "Margin compression",
+             "annual_change_pp": -2.5, "current_level": 8.0, "metric": "Gross_Margin_pct"},
+        ]
+        result = m.synthesize_company_narratives(findings, pd.DataFrame())
+        assert len(result) == 2
+        companies = {r["company"] for r in result}
+        assert companies == {"A", "B"}
+
+
+# ---------------------------------------------------------------------------
+# generate_findings_report — confidence + narrative additions
+# ---------------------------------------------------------------------------
+
+class TestGenerateFindingsReportConfidence:
+    def _sample_df(self):
+        return pd.DataFrame({"DENOM_CIA": ["A"], "DT_REFER": ["2023-12-31"]})
+
+    def test_low_confidence_in_separate_section(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(m, "OUTPUT_DIR", tmp_path)
+        findings = [
+            {"company": "A", "pattern": "Statistical anomaly", "severity": "HIGH",
+             "confidence_score": "LOW", "anomaly_type": "DATA_ISSUE",
+             "insight": "low confidence finding"},
+            {"company": "A", "pattern": "Margin compression", "severity": "HIGH",
+             "confidence_score": "HIGH", "insight": "high confidence finding"},
+        ]
+        m.generate_findings_report(findings, self._sample_df())
+        content = (tmp_path / "pattern_discovery_report.md").read_text(encoding="utf-8")
+        assert "Low Confidence" in content
+        assert "low confidence finding" in content
+
+    def test_low_confidence_excluded_from_company_section(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(m, "OUTPUT_DIR", tmp_path)
+        findings = [
+            {"company": "A", "pattern": "Statistical anomaly", "severity": "HIGH",
+             "confidence_score": "LOW", "anomaly_type": "DATA_ISSUE",
+             "insight": "should be in low conf section only"},
+        ]
+        m.generate_findings_report(findings, self._sample_df())
+        content = (tmp_path / "pattern_discovery_report.md").read_text(encoding="utf-8")
+        # The LOW finding must NOT appear inside the company section (## A)
+        company_section_end = content.index("---", content.index("## A"))
+        company_section = content[content.index("## A"):company_section_end]
+        assert "should be in low conf section only" not in company_section
+
+    def test_narrative_at_top_of_company_section(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(m, "OUTPUT_DIR", tmp_path)
+        findings = [
+            {"company": "A", "pattern": "Company Narrative", "severity": "SUMMARY",
+             "confidence_score": "SUMMARY", "insight": "The company narrative."},
+            {"company": "A", "pattern": "Margin compression", "severity": "HIGH",
+             "confidence_score": "HIGH", "insight": "A regular finding."},
+        ]
+        m.generate_findings_report(findings, self._sample_df())
+        content = (tmp_path / "pattern_discovery_report.md").read_text(encoding="utf-8")
+        assert content.index("The company narrative.") < content.index("A regular finding.")
+
+    def test_macro_environment_section_in_report(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(m, "OUTPUT_DIR", tmp_path)
+        findings = [{"company": "A", "pattern": "Margin compression", "severity": "HIGH",
+                     "confidence_score": "HIGH", "insight": "A finding."}]
+        m.generate_findings_report(findings, self._sample_df())
+        content = (tmp_path / "pattern_discovery_report.md").read_text(encoding="utf-8")
+        assert "Macro Environment" in content
+        # Macro Environment section appears before the company section
+        assert content.index("Macro Environment") < content.index("## A")
+
+
+# ---------------------------------------------------------------------------
+# _get_macro_context
+# ---------------------------------------------------------------------------
+
+class TestGetMacroContext:
+    def test_q_format_h1(self):
+        ctx = m._get_macro_context("Q1 2022")
+        assert ctx != ''
+        assert ctx == m.MACRO_CONTEXT["2022-H1"]
+
+    def test_q_format_h2(self):
+        ctx = m._get_macro_context("Q3 2022")
+        assert ctx != ''
+        assert ctx == m.MACRO_CONTEXT["2022-H2"]
+
+    def test_q2_is_h1(self):
+        ctx = m._get_macro_context("Q2 2021")
+        assert ctx == m.MACRO_CONTEXT["2021-H1"]
+
+    def test_q4_is_h2(self):
+        ctx = m._get_macro_context("Q4 2020")
+        assert ctx == m.MACRO_CONTEXT["2020-H2"]
+
+    def test_date_format_h1(self):
+        ctx = m._get_macro_context("2021-03-31")
+        assert ctx == m.MACRO_CONTEXT["2021-H1"]
+
+    def test_date_format_h2(self):
+        ctx = m._get_macro_context("2022-09-30")
+        assert ctx == m.MACRO_CONTEXT["2022-H2"]
+
+    def test_unknown_period_returns_empty(self):
+        assert m._get_macro_context("2099-01-01") == ''
+
+    def test_invalid_string_returns_empty(self):
+        assert m._get_macro_context("not a date") == ''
+
+
+# ---------------------------------------------------------------------------
+# _add_macro_context_to_findings
+# ---------------------------------------------------------------------------
+
+class TestAddMacroContextToFindings:
+    def test_statistical_anomaly_gets_context(self):
+        findings = [{"pattern": "Statistical anomaly", "period": "2022-09-30",
+                     "insight": "Original insight."}]
+        m._add_macro_context_to_findings(findings)
+        assert "Macro context" in findings[0]["insight"]
+        assert "macro_context" in findings[0]
+
+    def test_revenue_cost_decoupling_gets_context(self):
+        findings = [{"pattern": "Revenue-cost decoupling", "period": "2021-06-30",
+                     "insight": "Decoupling found."}]
+        m._add_macro_context_to_findings(findings)
+        assert "Macro context" in findings[0]["insight"]
+
+    def test_yoy_finding_gets_context(self):
+        findings = [{"pattern": "YoY quarter comparison", "period": "Q3 2021",
+                     "insight": "YoY finding."}]
+        m._add_macro_context_to_findings(findings)
+        assert "Macro context" in findings[0]["insight"]
+
+    def test_non_period_finding_unchanged(self):
+        findings = [{"pattern": "Margin compression", "insight": "A finding."}]
+        original = findings[0]["insight"]
+        m._add_macro_context_to_findings(findings)
+        assert findings[0]["insight"] == original
+        assert "macro_context" not in findings[0]
+
+    def test_unknown_period_does_not_add_context(self):
+        findings = [{"pattern": "Statistical anomaly", "period": "2099-03-31",
+                     "insight": "Future finding."}]
+        original = findings[0]["insight"]
+        m._add_macro_context_to_findings(findings)
+        assert findings[0]["insight"] == original
+
+
+# ---------------------------------------------------------------------------
+# TestValidateMetricRanges
+# ---------------------------------------------------------------------------
+
+class TestValidateMetricRanges:
+    def _clean_row(self):
+        return pd.DataFrame([{
+            "DENOM_CIA": "BRASKEM",
+            "DT_REFER": "2023-12-31",
+            "Gross_Margin_pct": 25.0,
+            "EBIT_Margin_pct": 10.0,
+            "COGS_pct_Revenue": 75.0,
+            "SGA_pct_Revenue": 8.0,
+        }])
+
+    def test_clean_row_has_no_flags(self):
+        df = self._clean_row()
+        result = m.validate_metric_ranges(df)
+        assert result.iloc[0]["_plausibility_flags"] == ""
+        assert result.iloc[0]["_has_plausibility_issue"] == False
+
+    def test_implausible_gross_margin_flagged(self):
+        df = self._clean_row()
+        df.loc[0, "Gross_Margin_pct"] = 120.0
+        result = m.validate_metric_ranges(df)
+        assert result.iloc[0]["_has_plausibility_issue"] == True
+
+    def test_implausible_cogs_flagged(self):
+        df = self._clean_row()
+        df.loc[0, "COGS_pct_Revenue"] = 150.0
+        result = m.validate_metric_ranges(df)
+        assert result.iloc[0]["_has_plausibility_issue"] == True
+
+    def test_multiple_issues_semicolon_separated(self):
+        df = self._clean_row()
+        df.loc[0, "Gross_Margin_pct"] = 120.0
+        df.loc[0, "COGS_pct_Revenue"] = 150.0
+        result = m.validate_metric_ranges(df)
+        flags = result.iloc[0]["_plausibility_flags"]
+        assert ";" in flags
+
+    def test_nan_values_not_flagged(self):
+        df = self._clean_row()
+        df.loc[0, "Gross_Margin_pct"] = float("nan")
+        result = m.validate_metric_ranges(df)
+        # NaN should not be flagged for Gross_Margin_pct
+        flags = result.iloc[0]["_plausibility_flags"]
+        assert "Gross_Margin_pct" not in flags
+
+
+# ---------------------------------------------------------------------------
+# TestClassifyAnomalyType  (formerly TestClassifyAnomalyTypeDq)
+# ---------------------------------------------------------------------------
+
+class TestClassifyAnomalyType:
+    def test_non_standalone_outside_range_is_data_issue(self):
+        # Gross_Margin_pct=120 is above (80), not standalone → DATA_ISSUE
+        result = m.classify_anomaly_type(
+            value=120.0, metric="Gross_Margin_pct",
+            normal_low=0.0, normal_high=50.0,
+            is_standalone=False,
+        )
+        assert result == "DATA_ISSUE"
+
+    def test_standalone_outside_range_is_accounting_event(self):
+        # Gross_Margin_pct=120 is above (80), standalone → ACCOUNTING_EVENT
+        result = m.classify_anomaly_type(
+            value=120.0, metric="Gross_Margin_pct",
+            normal_low=0.0, normal_high=50.0,
+            is_standalone=True,
+        )
+        assert result == "ACCOUNTING_EVENT"
+
+    def test_adjacent_anomalous_is_valid_signal(self):
+        result = m.classify_anomaly_type(
+            value=30.0, metric="Gross_Margin_pct",
+            normal_low=0.0, normal_high=50.0,
+            adjacent_periods_anomalous=True,
+        )
+        assert result == "VALID_SIGNAL"
+
+    def test_peer_confirmed_is_event_driven(self):
+        result = m.classify_anomaly_type(
+            value=30.0, metric="Gross_Margin_pct",
+            normal_low=0.0, normal_high=50.0,
+            has_peer_confirmation=True,
+        )
+        assert result == "EVENT_DRIVEN_BUT_PLAUSIBLE"
+
+    def test_isolated_within_range_is_low_confidence(self):
+        result = m.classify_anomaly_type(
+            value=30.0, metric="Gross_Margin_pct",
+            normal_low=0.0, normal_high=50.0,
+        )
+        assert result == "LOW_CONFIDENCE_SIGNAL"
+
+
+# ---------------------------------------------------------------------------
+# TestAssignDataConfidence
+# ---------------------------------------------------------------------------
+
+class TestAssignDataConfidence:
+    def _df(self, gross_margin=25.0, has_plausibility=None, is_standalone=None):
+        row = {"DENOM_CIA": "BRASKEM", "DT_REFER": "2023-12-31",
+               "Gross_Margin_pct": gross_margin}
+        if has_plausibility is not None:
+            row["_has_plausibility_issue"] = has_plausibility
+            row["_plausibility_flags"] = "Gross_Margin_pct=120.0 outside [-50,80]" if has_plausibility else ""
+        if is_standalone is not None:
+            row["is_standalone"] = is_standalone
+        return pd.DataFrame([row])
+
+    def test_clean_row_gets_high_confidence(self):
+        df = self._df(gross_margin=25.0)
+        result = m.assign_data_confidence(df)
+        assert result.iloc[0]["_row_confidence"] == "HIGH"
+
+    def test_implausible_non_standalone_gets_low(self):
+        df = self._df(has_plausibility=True, is_standalone=False)
+        result = m.assign_data_confidence(df)
+        assert result.iloc[0]["_row_confidence"] == "LOW"
+
+    def test_implausible_standalone_gets_medium(self):
+        df = self._df(has_plausibility=True, is_standalone=True)
+        result = m.assign_data_confidence(df)
+        assert result.iloc[0]["_row_confidence"] == "MEDIUM"
+
+
+# ---------------------------------------------------------------------------
+# TestIsBelowPeer / TestIsAbovePeer
+# ---------------------------------------------------------------------------
+
+class TestIsBelowPeer:
+    def test_n2_margin_below_peer(self):
+        # company_value < peer_value for Gross_Margin_pct → below peer
+        f = {
+            "pattern": "Peer divergence",
+            "metric": "Gross_Margin_pct",
+            "company_value": 10.0,
+            "peer_value": 30.0,
+            "gap_pp": 20.0,
+        }
+        assert m._is_below_peer(f) == True
+
+    def test_n2_cost_above_peer(self):
+        # company_value > peer_value for COGS_pct_Revenue → below peer (worse)
+        f = {
+            "pattern": "Peer divergence",
+            "metric": "COGS_pct_Revenue",
+            "company_value": 85.0,
+            "peer_value": 65.0,
+            "gap_pp": 20.0,
+        }
+        assert m._is_below_peer(f) == True
+
+    def test_z_score_negative_margin_below_peer(self):
+        # z_score=-1.5, Gross_Margin_pct → below peer
+        f = {
+            "pattern": "Peer divergence",
+            "metric": "Gross_Margin_pct",
+            "company_value": 10.0,
+            "peer_average": 25.0,
+            "z_score": -1.5,
+        }
+        assert m._is_below_peer(f) == True
+
+    def test_non_peer_finding_returns_false(self):
+        f = {"pattern": "Margin compression", "metric": "Gross_Margin_pct"}
+        assert m._is_below_peer(f) == False
+
+
+class TestIsAbovePeer:
+    def test_n2_margin_above_peer(self):
+        f = {
+            "pattern": "Peer divergence",
+            "metric": "Gross_Margin_pct",
+            "company_value": 40.0,
+            "peer_value": 20.0,
+            "gap_pp": 20.0,
+        }
+        assert m._is_above_peer(f) == True
+
+    def test_n2_cost_below_peer_is_above(self):
+        # company_value < peer_value for COGS → better (above peer)
+        f = {
+            "pattern": "Peer divergence",
+            "metric": "COGS_pct_Revenue",
+            "company_value": 55.0,
+            "peer_value": 80.0,
+            "gap_pp": 25.0,
+        }
+        assert m._is_above_peer(f) == True
+
+    def test_non_peer_finding_returns_false(self):
+        f = {"pattern": "Cost composition drift", "metric": "COGS_pct_Revenue"}
+        assert m._is_above_peer(f) == False
+
+
+# ---------------------------------------------------------------------------
+# TestBuildCompositeSignals
+# ---------------------------------------------------------------------------
+
+class TestBuildCompositeSignals:
+    def _df(self):
+        return pd.DataFrame({
+            "DENOM_CIA": ["BRASKEM"],
+            "DT_REFER": ["2023-12-31"],
+        })
+
+    def test_cost_drift_plus_margin_comp_triggers_structural(self):
+        findings = [
+            {"company": "BRASKEM", "pattern": "Cost composition drift",
+             "metric": "COGS_pct_Revenue", "shift_pp": 8.0,
+             "severity": "HIGH", "confidence_score": "HIGH"},
+            {"company": "BRASKEM", "pattern": "Margin compression",
+             "metric": "Gross_Margin_pct", "annual_change_pp": -5.0,
+             "current_level": 15.0, "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        types = [r["composite_signal_type"] for r in result]
+        assert "STRUCTURAL_COMPETITIVENESS_ISSUE" in types
+
+    def test_neg_decouple_plus_margin_comp_triggers_neg_leverage(self):
+        findings = [
+            {"company": "BRASKEM", "pattern": "Revenue-cost decoupling",
+             "divergence_pp": 15.0, "revenue_change_pct": 5.0, "cogs_change_pct": 20.0,
+             "period": "2023", "severity": "HIGH", "confidence_score": "HIGH"},
+            {"company": "BRASKEM", "pattern": "Margin compression",
+             "metric": "Gross_Margin_pct", "annual_change_pp": -4.0,
+             "current_level": 18.0, "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        types = [r["composite_signal_type"] for r in result]
+        assert "NEGATIVE_OPERATING_LEVERAGE" in types
+
+    def test_isolated_anomaly_no_trend_triggers_non_recurring(self):
+        # LOW_CONFIDENCE_SIGNAL is the current DQ taxonomy for isolated anomalies
+        findings = [
+            {"company": "BRASKEM", "pattern": "Statistical anomaly",
+             "anomaly_type": "LOW_CONFIDENCE_SIGNAL", "period": "2023-09-30",
+             "severity": "HIGH", "confidence_score": "MEDIUM"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        types = [r["composite_signal_type"] for r in result]
+        assert "NON_RECURRING_EVENT" in types
+
+    def test_peers_above_stable_margins_triggers_outperformance(self):
+        findings = [
+            {"company": "BRASKEM", "pattern": "Peer divergence",
+             "metric": "Gross_Margin_pct",
+             "company_value": 40.0, "peer_value": 20.0,
+             "gap_pp": 20.0, "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        types = [r["composite_signal_type"] for r in result]
+        assert "RELATIVE_OUTPERFORMANCE" in types
+
+    def test_margin_exp_plus_yoy_better_triggers_recovery(self):
+        findings = [
+            {"company": "BRASKEM", "pattern": "Margin expansion",
+             "metric": "Gross_Margin_pct", "annual_change_pp": 4.0,
+             "current_level": 25.0, "severity": "MEDIUM", "confidence_score": "MEDIUM"},
+            {"company": "BRASKEM", "pattern": "YoY quarter comparison",
+             "yoy_change_pp": 20.0, "period": "Q3 2023",
+             "severity": "MEDIUM", "confidence_score": "MEDIUM"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        types = [r["composite_signal_type"] for r in result]
+        assert "RECOVERY_SIGNAL" in types
+
+    def test_no_findings_returns_empty(self):
+        result = m.build_composite_signals([], self._df())
+        assert result == []
+
+    def test_composite_signal_has_required_fields(self):
+        findings = [
+            {"company": "BRASKEM", "pattern": "Cost composition drift",
+             "metric": "COGS_pct_Revenue", "shift_pp": 8.0,
+             "severity": "HIGH", "confidence_score": "HIGH"},
+            {"company": "BRASKEM", "pattern": "Margin compression",
+             "metric": "Gross_Margin_pct", "annual_change_pp": -5.0,
+             "current_level": 15.0, "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        assert len(result) > 0
+        required = {
+            "company", "period", "analysis_window", "composite_signal_type",
+            "severity", "confidence", "supporting_signals", "signal_count",
+            "explanation", "recommended_investigation_angle",
+        }
+        for sig in result:
+            for key in required:
+                assert key in sig, f"Missing key '{key}' in {sig}"
+
+
+# ---------------------------------------------------------------------------
+# TestScoreCompanyRisk
+# ---------------------------------------------------------------------------
+
+class TestScoreCompanyRisk:
+    def _df(self, company="BRASKEM"):
+        return pd.DataFrame({
+            "DENOM_CIA": [company] * 6,
+            "DT_REFER": [f"2022-Q{i+1}" for i in range(6)],
+            "EBIT_Margin_pct": [-5.0, -3.0, -8.0, -6.0, -10.0, -4.0],
+            "COGS_pct_Revenue": [92.0, 91.0, 93.0, 95.0, 94.0, 90.0],
+        })
+
+    def test_many_signals_gets_high_priority(self):
+        findings = [
+            {"company": "BRASKEM", "pattern": "Margin compression",
+             "annual_change_pp": -8.0, "severity": "HIGH", "confidence_score": "HIGH"},
+            {"company": "BRASKEM", "pattern": "Cost composition drift",
+             "shift_pp": 10.0, "severity": "HIGH", "confidence_score": "HIGH"},
+            {"company": "BRASKEM", "pattern": "Peer divergence",
+             "metric": "Gross_Margin_pct", "company_value": 5.0, "peer_value": 30.0,
+             "gap_pp": 25.0, "severity": "HIGH", "confidence_score": "HIGH"},
+            {"company": "BRASKEM", "pattern": "Revenue-cost decoupling",
+             "divergence_pp": 20.0, "revenue_change_pct": 5.0, "cogs_change_pct": 25.0,
+             "period": "2022", "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m.score_company_risk("BRASKEM", findings, [], self._df())
+        assert result["priority"] in ("HIGH", "CRITICAL")
+
+    def test_no_findings_gets_low_priority(self):
+        result = m.score_company_risk("BRASKEM", [], [], pd.DataFrame())
+        assert result["priority"] == "LOW"
+
+    def test_score_breakdown_has_five_dimensions(self):
+        result = m.score_company_risk("BRASKEM", [], [], pd.DataFrame())
+        dims = set(result["score_breakdown"].keys())
+        assert dims == {"magnitude", "persistence", "confirmation", "peer_gap", "data_confidence"}
+
+    def test_low_confidence_findings_penalize_data_confidence(self):
+        findings = [
+            {"company": "BRASKEM", "pattern": "Statistical anomaly",
+             "confidence_score": "LOW", "severity": "HIGH"},
+            {"company": "BRASKEM", "pattern": "Statistical anomaly",
+             "confidence_score": "LOW", "severity": "HIGH"},
+        ]
+        score = m._score_data_confidence(findings)
+        assert score < 10.0
+
+
+# ---------------------------------------------------------------------------
+# TestScoreComponentFunctions
+# ---------------------------------------------------------------------------
+
+class TestScoreComponentFunctions:
+    def test_magnitude_from_margin_compression(self):
+        # annual_change_pp=-8 → score = min(20, 8*2) = 16
+        findings = [
+            {"pattern": "Margin compression", "annual_change_pp": -8.0,
+             "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m._score_magnitude(findings)
+        assert abs(result - 16.0) < 0.01
+
+    def test_confirmation_increases_with_signal_types(self):
+        # 3 distinct negative signal types → _score_confirmation returns 15
+        findings = [
+            {"pattern": "Margin compression", "annual_change_pp": -5.0,
+             "severity": "HIGH", "confidence_score": "HIGH"},
+            {"pattern": "Cost composition drift", "shift_pp": 6.0,
+             "severity": "HIGH", "confidence_score": "HIGH"},
+            {"pattern": "Revenue-cost decoupling", "divergence_pp": 15.0,
+             "revenue_change_pct": 5.0, "cogs_change_pct": 20.0, "period": "2023",
+             "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m._score_confirmation(findings)
+        assert result == 15
+
+    def test_peer_gap_scores_from_gap_pp(self):
+        # gap_pp=25, _is_below_peer=True (margin, company_value < peer_value)
+        # expected = min(20, 25*0.8) = min(20, 20) = 20
+        findings = [
+            {"pattern": "Peer divergence", "metric": "Gross_Margin_pct",
+             "company_value": 5.0, "peer_value": 30.0,
+             "gap_pp": 25.0, "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m._score_peer_gap(findings)
+        assert abs(result - 20.0) < 0.01
+
+
+# ---------------------------------------------------------------------------
+# TestEnrichFindingsWithDq
+# ---------------------------------------------------------------------------
+
+class TestEnrichFindingsWithDq:
+    """Tests for _enrich_findings_with_dq — the core DQ wiring function."""
+
+    def _make_df(self, company, dt_refer, gross_margin, is_standalone=True):
+        """Build a minimal df that has already been through validate/assign steps."""
+        df = pd.DataFrame([{
+            'DENOM_CIA': company,
+            'DT_REFER': dt_refer,
+            'Gross_Margin_pct': gross_margin,
+            'is_standalone': is_standalone,
+        }])
+        return m.assign_data_confidence(m.validate_metric_ranges(df))
+
+    def test_implausible_non_standalone_gets_data_issue(self):
+        # Gross_Margin_pct=-200 is outside [-50, 80]; not standalone → DATA_ISSUE
+        df = self._make_df('A', '2022-06-30', -200.0, is_standalone=False)
+        findings = [{'company': 'A', 'metric': 'Gross_Margin_pct', 'pattern': 'Statistical anomaly',
+                     'period': '2022-06-30', 'value': -200.0, 'confidence_score': 'HIGH'}]
+        m._enrich_findings_with_dq(findings, df)
+        assert findings[0]['anomaly_type'] == 'DATA_ISSUE'
+
+    def test_data_issue_downgrades_confidence_score(self):
+        # DATA_ISSUE finding should have confidence_score forced to LOW (by _enrich directly)
+        df = self._make_df('A', '2022-06-30', -200.0, is_standalone=False)
+        findings = [{'company': 'A', 'metric': 'Gross_Margin_pct', 'pattern': 'Statistical anomaly',
+                     'period': '2022-06-30', 'value': -200.0, 'confidence_score': 'HIGH'}]
+        m._enrich_findings_with_dq(findings, df)
+        assert findings[0]['confidence_score'] == 'LOW'
+
+    def test_implausible_standalone_gets_accounting_event(self):
+        # Gross_Margin_pct=-200 outside range; standalone → ACCOUNTING_EVENT
+        df = self._make_df('A', '2022-06-30', -200.0, is_standalone=True)
+        findings = [{'company': 'A', 'metric': 'Gross_Margin_pct', 'pattern': 'Statistical anomaly',
+                     'period': '2022-06-30', 'value': -200.0, 'confidence_score': 'HIGH'}]
+        m._enrich_findings_with_dq(findings, df)
+        assert findings[0]['anomaly_type'] == 'ACCOUNTING_EVENT'
+
+    def test_peer_confirmed_gets_event_driven(self):
+        # Two companies with findings on the same metric in the same year → peer confirmation
+        df_a = self._make_df('A', '2022-06-30', -200.0, is_standalone=True)
+        df_b = self._make_df('B', '2022-06-30', -200.0, is_standalone=True)
+        df = pd.concat([df_a, df_b], ignore_index=True)
+        findings = [
+            {'company': 'A', 'metric': 'Gross_Margin_pct', 'pattern': 'Statistical anomaly',
+             'period': '2022-06-30', 'value': -200.0, 'confidence_score': 'HIGH'},
+            {'company': 'B', 'metric': 'Gross_Margin_pct', 'pattern': 'Statistical anomaly',
+             'period': '2022-06-30', 'value': -200.0, 'confidence_score': 'HIGH'},
+        ]
+        m._enrich_findings_with_dq(findings, df)
+        assert findings[0]['anomaly_type'] == 'EVENT_DRIVEN_BUT_PLAUSIBLE'
+
+    def test_adjacent_anomalous_gets_valid_signal(self):
+        # Two findings for same company+metric within 1 quarter → adjacent_periods_anomalous
+        # Both are outside plausibility range and standalone → without adjacency = ACCOUNTING_EVENT,
+        # but adjacency rule fires first → VALID_SIGNAL
+        df = self._make_df('A', '2022-06-30', -200.0, is_standalone=True)
+        findings = [
+            {'company': 'A', 'metric': 'Gross_Margin_pct', 'pattern': 'Statistical anomaly',
+             'period': '2022-03-31', 'value': -200.0, 'confidence_score': 'MEDIUM'},
+            {'company': 'A', 'metric': 'Gross_Margin_pct', 'pattern': 'Statistical anomaly',
+             'period': '2022-06-30', 'value': -200.0, 'confidence_score': 'MEDIUM'},
+        ]
+        m._enrich_findings_with_dq(findings, df)
+        june = next(f for f in findings if f['period'] == '2022-06-30')
+        # Adjacent period (March) also has a finding → VALID_SIGNAL
+        assert june['anomaly_type'] == 'VALID_SIGNAL'
+
+    def test_all_findings_get_confidence_reason(self):
+        # Every enriched finding must have a non-empty confidence_reason
+        df = self._make_df('A', '2022-06-30', 30.0)  # clean data
+        findings = [{'company': 'A', 'metric': 'Gross_Margin_pct', 'pattern': 'Statistical anomaly',
+                     'period': '2022-06-30', 'value': 30.0, 'confidence_score': 'MEDIUM'}]
+        m._enrich_findings_with_dq(findings, df)
+        assert 'confidence_reason' in findings[0]
+        assert findings[0]['confidence_reason'] != ''
+
+    def test_non_period_finding_gets_valid_signal_on_clean_data(self):
+        # Trend finding (no period field) on a company with clean data → VALID_SIGNAL
+        df = self._make_df('A', '2022-12-31', 30.0)
+        findings = [{'company': 'A', 'metric': 'Gross_Margin_pct', 'pattern': 'Margin compression',
+                     'annual_change_pp': -3.0, 'confidence_score': 'MEDIUM'}]
+        m._enrich_findings_with_dq(findings, df)
+        assert findings[0]['anomaly_type'] == 'VALID_SIGNAL'
+
+
+# ---------------------------------------------------------------------------
+# TestNormalizeFindings
+# ---------------------------------------------------------------------------
+
+class TestNormalizeFindings:
+    """Tests for normalize_findings — the normalization pre-pass for composite signals."""
+
+    def test_summary_findings_excluded(self):
+        findings = [
+            {"company": "A", "pattern": "Margin compression", "severity": "HIGH",
+             "confidence_score": "HIGH"},
+            {"company": "A", "pattern": "Company Narrative", "severity": "SUMMARY",
+             "confidence_score": "SUMMARY"},
+        ]
+        result = m.normalize_findings(findings)
+        assert len(result) == 1
+        assert result[0]["pattern"] == "Margin compression"
+
+    def test_company_narrative_excluded(self):
+        findings = [
+            {"company": "A", "pattern": "Company Narrative", "severity": "HIGH",
+             "confidence_score": "HIGH"},
+            {"company": "A", "pattern": "Cost composition drift", "severity": "HIGH",
+             "confidence_score": "HIGH", "shift_pp": 5.0},
+        ]
+        result = m.normalize_findings(findings)
+        assert len(result) == 1
+        assert result[0]["pattern"] == "Cost composition drift"
+
+    def test_legacy_anomaly_type_migrated(self):
+        # Old pipeline strings should be mapped to current DQ taxonomy
+        findings = [
+            {"company": "A", "pattern": "Statistical anomaly", "severity": "HIGH",
+             "anomaly_type": "likely_one_time_event", "confidence_score": "MEDIUM"},
+            {"company": "A", "pattern": "Statistical anomaly", "severity": "HIGH",
+             "anomaly_type": "likely_structural_shift", "confidence_score": "HIGH"},
+            {"company": "A", "pattern": "Statistical anomaly", "severity": "HIGH",
+             "anomaly_type": "likely_data_artifact", "confidence_score": "LOW"},
+        ]
+        result = m.normalize_findings(findings)
+        assert result[0]["anomaly_type"] == "LOW_CONFIDENCE_SIGNAL"
+        assert result[1]["anomaly_type"] == "VALID_SIGNAL"
+        assert result[2]["anomaly_type"] == "DATA_ISSUE"
+
+    def test_original_dicts_not_mutated(self):
+        findings = [
+            {"company": "A", "pattern": "Statistical anomaly", "severity": "HIGH",
+             "anomaly_type": "likely_one_time_event", "confidence_score": "MEDIUM"},
+        ]
+        m.normalize_findings(findings)
+        # Original dict should be untouched
+        assert findings[0]["anomaly_type"] == "likely_one_time_event"
+
+    def test_current_taxonomy_strings_unchanged(self):
+        findings = [
+            {"company": "A", "pattern": "Statistical anomaly", "severity": "HIGH",
+             "anomaly_type": "LOW_CONFIDENCE_SIGNAL", "confidence_score": "MEDIUM"},
+        ]
+        result = m.normalize_findings(findings)
+        assert result[0]["anomaly_type"] == "LOW_CONFIDENCE_SIGNAL"
+
+
+# ---------------------------------------------------------------------------
+# TestExplainCompositeSignal
+# ---------------------------------------------------------------------------
+
+class TestExplainCompositeSignal:
+    """Tests for explain_composite_signal — the explanation factory."""
+
+    def test_structural_explanation_includes_shift_pp(self):
+        findings = [
+            {"pattern": "Cost composition drift", "shift_pp": 12.5},
+            {"pattern": "Margin compression", "annual_change_pp": -4.0, "current_level": 10.0},
+        ]
+        explanation, angle = m.explain_composite_signal(
+            "STRUCTURAL_COMPETITIVENESS_ISSUE", "BRASKEM", findings
+        )
+        assert "12.5" in explanation
+        assert "BRASKEM" in explanation
+        assert len(angle) > 0
+
+    def test_sector_cycle_uses_sector_context(self):
+        findings = [{"pattern": "Margin compression", "annual_change_pp": -3.0}]
+        ctx = {"peers_with_compression": 3, "n_peers": 4}
+        explanation, _ = m.explain_composite_signal(
+            "SECTOR_CYCLE_PRESSURE", "GERDAU", findings, sector_context=ctx
+        )
+        assert "3" in explanation
+        assert "GERDAU" in explanation
+
+    def test_non_recurring_includes_period(self):
+        findings = [
+            {"pattern": "Statistical anomaly", "period": "2022-06-30",
+             "anomaly_type": "LOW_CONFIDENCE_SIGNAL"},
+        ]
+        explanation, _ = m.explain_composite_signal(
+            "NON_RECURRING_EVENT", "UNIPAR", findings
+        )
+        assert "2022-06-30" in explanation
+        assert "UNIPAR" in explanation
+
+    def test_unknown_type_returns_fallback(self):
+        explanation, angle = m.explain_composite_signal(
+            "UNKNOWN_SIGNAL_TYPE", "VALE", []
+        )
+        assert "VALE" in explanation
+        assert len(angle) > 0
+
+    def test_returns_tuple_of_two_strings(self):
+        result = m.explain_composite_signal("RECOVERY_SIGNAL", "SUZANO", [
+            {"pattern": "Margin expansion", "annual_change_pp": 3.0},
+        ])
+        assert isinstance(result, tuple)
+        assert len(result) == 2
+        assert all(isinstance(s, str) for s in result)
+
+
+# ---------------------------------------------------------------------------
+# Additional TestBuildCompositeSignals tests
+# ---------------------------------------------------------------------------
+
+class TestBuildCompositeSignalsExtended:
+    def _df(self):
+        return pd.DataFrame({
+            "DENOM_CIA": ["BRASKEM"],
+            "DT_REFER": ["2023-12-31"],
+        })
+
+    def test_analysis_window_field_present(self):
+        findings = [
+            {"company": "BRASKEM", "pattern": "Cost composition drift",
+             "metric": "COGS_pct_Revenue", "shift_pp": 8.0,
+             "severity": "HIGH", "confidence_score": "HIGH"},
+            {"company": "BRASKEM", "pattern": "Margin compression",
+             "metric": "Gross_Margin_pct", "annual_change_pp": -5.0,
+             "current_level": 15.0, "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        assert len(result) > 0
+        for sig in result:
+            assert "analysis_window" in sig
+            assert sig["analysis_window"] != ""
+
+    def test_cost_inflation_pressure_triggers(self):
+        # cost_drift_pos + neg_decouple, but NO margin compression → COST_INFLATION_PRESSURE
+        findings = [
+            {"company": "BRASKEM", "pattern": "Cost composition drift",
+             "metric": "COGS_pct_Revenue", "shift_pp": 6.0,
+             "severity": "MEDIUM", "confidence_score": "MEDIUM"},
+            {"company": "BRASKEM", "pattern": "Revenue-cost decoupling",
+             "divergence_pp": 12.0, "revenue_change_pct": 5.0, "cogs_change_pct": 18.0,
+             "period": "2023", "severity": "MEDIUM", "confidence_score": "MEDIUM"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        types = [r["composite_signal_type"] for r in result]
+        assert "COST_INFLATION_PRESSURE" in types
+
+    def test_event_driven_anomaly_also_triggers_non_recurring(self):
+        # EVENT_DRIVEN_BUT_PLAUSIBLE is also in the anomalies_ot bucket
+        findings = [
+            {"company": "BRASKEM", "pattern": "Statistical anomaly",
+             "anomaly_type": "EVENT_DRIVEN_BUT_PLAUSIBLE", "period": "2022-06-30",
+             "severity": "HIGH", "confidence_score": "MEDIUM"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        types = [r["composite_signal_type"] for r in result]
+        assert "NON_RECURRING_EVENT" in types
+
+    def test_legacy_anomaly_type_triggers_non_recurring(self):
+        # normalize_findings should map old strings before rules evaluate
+        findings = [
+            {"company": "BRASKEM", "pattern": "Statistical anomaly",
+             "anomaly_type": "likely_one_time_event", "period": "2023-09-30",
+             "severity": "HIGH", "confidence_score": "MEDIUM"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        types = [r["composite_signal_type"] for r in result]
+        assert "NON_RECURRING_EVENT" in types
+
+    def test_low_confidence_findings_downgrade_composite_confidence(self):
+        # ALL supporting findings have confidence_score='LOW' → composite confidence='LOW'
+        findings = [
+            {"company": "BRASKEM", "pattern": "Cost composition drift",
+             "metric": "COGS_pct_Revenue", "shift_pp": 8.0,
+             "severity": "HIGH", "confidence_score": "LOW"},
+            {"company": "BRASKEM", "pattern": "Margin compression",
+             "metric": "Gross_Margin_pct", "annual_change_pp": -5.0,
+             "current_level": 15.0, "severity": "HIGH", "confidence_score": "LOW"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        structural = [r for r in result if r["composite_signal_type"] == "STRUCTURAL_COMPETITIVENESS_ISSUE"]
+        assert len(structural) == 1
+        assert structural[0]["confidence"] == "LOW"
+
+    def test_mixed_confidence_caps_at_medium(self):
+        # Majority LOW → base HIGH capped to MEDIUM
+        findings = [
+            {"company": "BRASKEM", "pattern": "Cost composition drift",
+             "metric": "COGS_pct_Revenue", "shift_pp": 8.0,
+             "severity": "HIGH", "confidence_score": "LOW"},
+            {"company": "BRASKEM", "pattern": "Cost composition drift",
+             "metric": "SGA_pct_Revenue", "shift_pp": 4.0,
+             "severity": "HIGH", "confidence_score": "LOW"},
+            {"company": "BRASKEM", "pattern": "Margin compression",
+             "metric": "Gross_Margin_pct", "annual_change_pp": -5.0,
+             "current_level": 15.0, "severity": "HIGH", "confidence_score": "HIGH"},
+        ]
+        result = m.build_composite_signals(findings, self._df())
+        structural = [r for r in result if r["composite_signal_type"] == "STRUCTURAL_COMPETITIVENESS_ISSUE"]
+        assert len(structural) == 1
+        # 2 of 3 signals are LOW → majority LOW → HIGH capped to MEDIUM
+        assert structural[0]["confidence"] == "MEDIUM"
+
+
+# ---------------------------------------------------------------------------
+# TestComputeCompositeConfidence
+# ---------------------------------------------------------------------------
+
+class TestComputeCompositeConfidence:
+    def test_all_low_returns_low(self):
+        findings = [{"confidence_score": "LOW"}, {"confidence_score": "LOW"}]
+        assert m._compute_composite_confidence("HIGH", findings) == "LOW"
+
+    def test_majority_low_caps_high_to_medium(self):
+        findings = [{"confidence_score": "LOW"}, {"confidence_score": "LOW"},
+                    {"confidence_score": "HIGH"}]
+        assert m._compute_composite_confidence("HIGH", findings) == "MEDIUM"
+
+    def test_majority_low_keeps_medium(self):
+        findings = [{"confidence_score": "LOW"}, {"confidence_score": "LOW"},
+                    {"confidence_score": "HIGH"}]
+        assert m._compute_composite_confidence("MEDIUM", findings) == "MEDIUM"
+
+    def test_minority_low_keeps_base_confidence(self):
+        findings = [{"confidence_score": "LOW"}, {"confidence_score": "HIGH"},
+                    {"confidence_score": "HIGH"}]
+        assert m._compute_composite_confidence("HIGH", findings) == "HIGH"
+
+    def test_no_findings_returns_base(self):
+        assert m._compute_composite_confidence("HIGH", []) == "HIGH"

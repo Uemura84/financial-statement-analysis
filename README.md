@@ -16,10 +16,11 @@ Public financial data already reveals patterns that finance teams miss. Internal
 |---|---|---|---|
 | Braskem | BRKM5 | Petrochemical (resins, chemicals) | Largest in Americas, complex cost structure |
 | Unipar | UNIP6 | Cloro-soda, PVC | Simpler business, good comparison |
-| Elekeiroz | — | Specialty chemicals | Itaúsa group, niche player |
 | Suzano | SUZB3 | Pulp & paper | Cross-sector comparison (also capital-intensive) |
 | Gerdau | GGBR4 | Steel | Cross-sector comparison |
 | Vale | VALE3 | Mining | Cross-sector comparison |
+
+> Elekeiroz was originally targeted but has insufficient CVM filings; excluded from the active pipeline.
 
 ## Quick Start
 
@@ -54,8 +55,11 @@ python scripts/02_pattern_discovery.py
 This will:
 - Run 6 pattern detection algorithms on the structured data
 - Output ~40–50 findings (noise-filtered, capped per company per pattern)
+- Classify every finding with a DQ-validated anomaly type (`DATA_ISSUE`, `ACCOUNTING_EVENT`, `VALID_SIGNAL`, `EVENT_DRIVEN_BUT_PLAUSIBLE`, `LOW_CONFIDENCE_SIGNAL`)
+- Build composite signals aggregating correlated findings into 8 named signal types
+- Score each company 0–100 across 5 risk dimensions and assign a priority label (CRITICAL / HIGH / MEDIUM / LOW)
 - Generate a findings report (`data/findings/pattern_discovery_report.md`)
-- Save structured findings as CSV for further analysis
+- Save structured findings, composite signals, and risk scores as CSVs
 
 ### Step 3: Bring Findings to Claude
 
@@ -109,6 +113,51 @@ Each ZIP contains CSVs with these key columns:
 
 Findings are capped per company per pattern (HIGH severity kept first) and post-processed to remove YoY findings that duplicate anomaly findings for the same period.
 
+## Data Quality and Confidence Layer
+
+Every finding is enriched with a DQ classification before composite signals are built:
+
+| Anomaly Type | Meaning |
+|---|---|
+| `DATA_ISSUE` | Non-standalone row with implausible metric value — likely a pipeline artifact |
+| `ACCOUNTING_EVENT` | Standalone row with implausible value — possible one-time item or restatement |
+| `VALID_SIGNAL` | Adjacent periods also anomalous — consistent structural pattern |
+| `EVENT_DRIVEN_BUT_PLAUSIBLE` | Peer companies show the same pattern — likely industry-wide event |
+| `LOW_CONFIDENCE_SIGNAL` | Isolated spike with no adjacent persistence or peer confirmation |
+
+`DATA_ISSUE` findings are forced to `LOW` confidence score. `ACCOUNTING_EVENT` findings are capped at `MEDIUM`.
+
+## Composite Signal Engine
+
+Correlated findings per company are aggregated into named composite signals:
+
+| Signal Type | What It Means |
+|---|---|
+| `STRUCTURAL_COMPETITIVENESS_ISSUE` | Sustained margin compression vs. peers |
+| `NEGATIVE_OPERATING_LEVERAGE` | Costs growing faster than revenue |
+| `SECTOR_CYCLE_PRESSURE` | Industry-wide margin compression |
+| `COST_STRUCTURE_DETERIORATION` | COGS and SG&A drifting upward structurally |
+| `PRICING_POWER_EROSION` | Revenue-cost decoupling indicating lost pass-through |
+| `OPERATIONAL_VOLATILITY` | High quarter-to-quarter instability |
+| `NON_RECURRING_EVENT` | Isolated anomaly confirmed by data quality layer |
+| `PEER_OUTPERFORMANCE` | Margin above sector peers in latest period |
+
+Composite confidence is DQ-adjusted: if the majority of supporting findings are `LOW` confidence, the composite is capped at `MEDIUM`.
+
+## Risk Scoring
+
+Each company receives a 0–100 risk score across 5 dimensions:
+
+| Dimension | What It Captures |
+|---|---|
+| Magnitude | How severe are the detected patterns? |
+| Persistence | How long have the patterns lasted? |
+| Confirmation | Are findings corroborated across multiple patterns? |
+| Peer gap | How far below sector peers in key metrics? |
+| Data confidence | Penalises scores when data quality is low |
+
+Priority labels: **CRITICAL** (≥80) · **HIGH** (≥60) · **MEDIUM** (≥35) · **LOW** (<35)
+
 ## File Structure
 
 ```
@@ -119,14 +168,18 @@ financial-statement-analysis/
 ├── tests/
 │   ├── conftest.py                 # Script loader for digit-prefixed files
 │   ├── test_download_and_parse.py  # 24 tests for pipeline functions
-│   └── test_pattern_discovery.py  # 59 tests for pattern detection
+│   └── test_pattern_discovery.py  # 161 tests for pattern detection, DQ, composite signals, risk scoring
 ├── requirements.txt
 ├── README.md
 └── data/
     ├── raw/                        # Downloaded ZIPs from CVM
     ├── processed/                  # Filtered CSVs per company
     ├── analysis/                   # Structured analysis tables + quality_stats.json
-    └── findings/                   # Pattern discovery report + structured CSV
+    └── findings/
+        ├── pattern_discovery_report.md   # Human-readable findings report
+        ├── findings_structured.csv       # All findings with anomaly_type + confidence_reason
+        ├── composite_signals.csv         # Composite signals per company
+        └── company_risk_scores.csv       # Risk scores, priority labels, top drivers
 ```
 
 ## Running Tests
@@ -135,7 +188,7 @@ financial-statement-analysis/
 pytest tests/ -v
 ```
 
-83 tests covering all pipeline functions and pattern algorithms.
+185 tests covering pipeline functions, pattern algorithms, DQ classification, composite signal engine, and risk scoring.
 
 ## What to Look For (Domain Knowledge Guide)
 
